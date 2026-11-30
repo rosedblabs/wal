@@ -52,6 +52,7 @@ type segment struct {
 	currentBlockNumber uint32
 	currentBlockSize   uint32
 	closed             bool
+	writeErr           error
 	header             []byte
 	startupBlock       *startupBlock
 	isStartupTraversal bool
@@ -147,6 +148,9 @@ func (seg *segment) NewReader() *segmentReader {
 func (seg *segment) Sync() error {
 	if seg.closed {
 		return nil
+	}
+	if seg.writeErr != nil {
+		return seg.writeErr
 	}
 	return seg.fd.Sync()
 }
@@ -280,6 +284,9 @@ func (seg *segment) writeAll(data [][]byte) (positions []*ChunkPosition, err err
 	if seg.closed {
 		return nil, ErrClosed
 	}
+	if seg.writeErr != nil {
+		return nil, seg.writeErr
+	}
 
 	// if any error occurs, restore the segment status
 	originBlockNumber := seg.currentBlockNumber
@@ -317,6 +324,9 @@ func (seg *segment) writeAll(data [][]byte) (positions []*ChunkPosition, err err
 func (seg *segment) Write(data []byte) (pos *ChunkPosition, err error) {
 	if seg.closed {
 		return nil, ErrClosed
+	}
+	if seg.writeErr != nil {
+		return nil, seg.writeErr
 	}
 
 	originBlockNumber := seg.currentBlockNumber
@@ -367,13 +377,23 @@ func (seg *segment) writeChunkBuffer(buf *bytebufferpool.ByteBuffer) error {
 		return errors.New("the current block size exceeds the maximum block size")
 	}
 
-	// write the data into underlying file
-	if _, err := seg.fd.Write(buf.Bytes()); err != nil {
+	// writeToBuffer already advanced Size, including any block padding.
+	startOffset := seg.Size() - int64(buf.Len())
+	// Even a failed write may change bytes in the cached block.
+	seg.startupBlock.blockNumber = -1
+	n, err := seg.fd.Write(buf.Bytes())
+	if err == nil && n != buf.Len() {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		// The callers restore the logical position on error. Restore the file
+		// too: O_APPEND would otherwise append retries after a partial record.
+		if truncateErr := seg.fd.Truncate(startOffset); truncateErr != nil {
+			seg.writeErr = fmt.Errorf("%w (truncate segment to %d: %v)", err, startOffset, truncateErr)
+			return seg.writeErr
+		}
 		return err
 	}
-
-	// the cached block can not be reused again after writes.
-	seg.startupBlock.blockNumber = -1
 	return nil
 }
 
